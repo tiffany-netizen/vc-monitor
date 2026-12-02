@@ -21,6 +21,9 @@ Supabase prerequisites:
     - vc_jobs table for VC job inserts
     - jobs table for companies job inserts
     - RLS disabled (or service-role key) on all target tables
+    - jobs.engagement_type and vc_jobs.engagement_type (nullable text) store
+      perm / fractional / interim / contract. If the column is missing the scraper
+      omits it and continues. See migrations/20261202_jobs_engagement_type.sql.
 """
 
 import argparse
@@ -128,16 +131,87 @@ def sb_get(table: str, params: dict, limit: int = 1000) -> list[dict]:
     return all_rows
 
 
+# Tables this process has learned do not have engagement_type yet. After the first
+# rejection, later writes omit the column so a missing migration cannot fail the scrape.
+_TABLES_MISSING_ENGAGEMENT_TYPE: set[str] = set()
+
+
+def _error_text(exc: BaseException, resp) -> str:
+    parts = []
+    if resp is not None:
+        text = getattr(resp, "text", None)
+        if isinstance(text, str) and text:
+            parts.append(text)
+    response = getattr(exc, "response", None)
+    if response is not None and response is not resp:
+        text = getattr(response, "text", None)
+        if isinstance(text, str) and text:
+            parts.append(text)
+    parts.append(str(exc))
+    return "\n".join(parts)
+
+
+def _missing_engagement_column(body: str) -> bool:
+    """True only for a schema-cache / undefined-column error about engagement_type.
+
+    A generic failure that happens to echo the request body must not qualify, or
+    we would drop the label for the rest of the run.
+    """
+    text = (body or "").lower()
+    if "engagement_type" not in text:
+        return False
+    return any(token in text for token in ("pgrst204", "42703", "schema cache", "does not exist"))
+
+
+def _without_engagement(data: dict) -> dict:
+    return {key: value for key, value in data.items() if key != "engagement_type"}
+
+
+def _payload_respecting_schema(table: str, data: dict) -> dict:
+    if table in _TABLES_MISSING_ENGAGEMENT_TYPE and "engagement_type" in data:
+        return _without_engagement(data)
+    return data
+
+
+def _note_missing_engagement_column(table: str) -> None:
+    if table in _TABLES_MISSING_ENGAGEMENT_TYPE:
+        return
+    _TABLES_MISSING_ENGAGEMENT_TYPE.add(table)
+    log.warning(
+        f"Supabase table {table} has no engagement_type column. "
+        "This run will omit it and keep scraping. Apply "
+        "migrations/20261202_jobs_engagement_type.sql before fractional, interim, "
+        "and contract roles can be filtered downstream."
+    )
+
+
 def sb_patch(table: str, filters: dict, data: dict) -> bool:
     """PATCH (update) rows matching filters."""
     url = f"{SUPABASE_URL}/{table}"
     filter_parts = [f"{k}=eq.{v}" for k, v in filters.items()]
     full_url = f"{url}?{'&'.join(filter_parts)}" if filter_parts else url
+    payload = _payload_respecting_schema(table, data) if isinstance(data, dict) else data
+    resp = None
     try:
-        resp = requests.patch(full_url, json=data, headers=sb_headers(), timeout=15)
+        resp = requests.patch(full_url, json=payload, headers=sb_headers(), timeout=15)
         resp.raise_for_status()
         return True
     except Exception as e:
+        if (
+            isinstance(payload, dict)
+            and "engagement_type" in payload
+            and _missing_engagement_column(_error_text(e, resp))
+        ):
+            _note_missing_engagement_column(table)
+            try:
+                resp = requests.patch(
+                    full_url, json=_without_engagement(payload), headers=sb_headers(), timeout=15,
+                )
+                resp.raise_for_status()
+                return True
+            except Exception as retry_error:
+                log.error(f"Supabase PATCH {table} failed: {retry_error}")
+                return False
         log.error(f"Supabase PATCH {table} failed: {e}")
         return False
 
@@ -178,11 +252,28 @@ def sb_upsert(table: str, data: dict | list[dict]) -> bool:
 
 def sb_insert(table: str, data: dict) -> bool:
     url = f"{SUPABASE_URL}/{table}"
+    payload = _payload_respecting_schema(table, data) if isinstance(data, dict) else data
+    resp = None
     try:
-        resp = requests.post(url, json=data, headers=sb_headers(), timeout=15)
+        resp = requests.post(url, json=payload, headers=sb_headers(), timeout=15)
         resp.raise_for_status()
         return True
     except Exception as e:
+        if (
+            isinstance(payload, dict)
+            and "engagement_type" in payload
+            and _missing_engagement_column(_error_text(e, resp))
+        ):
+            _note_missing_engagement_column(table)
+            try:
+                resp = requests.post(
+                    url, json=_without_engagement(payload), headers=sb_headers(), timeout=15,
+                )
+                resp.raise_for_status()
+                return True
+            except Exception as retry_error:
+                log.debug(f"Supabase INSERT {table} failed: {retry_error}")
+                return False
         log.debug(f"Supabase INSERT {table} failed: {e}")
         return False
 
@@ -274,9 +365,12 @@ def title_matches(title: str) -> bool:
 
 
 # A title can match the target patterns above and still be the wrong thing: a role selling
-# services TO a finance leader, a consulting engagement, or a marketing page that merely
+# services TO a finance leader, a consulting-firm posting, or a marketing page that merely
 # mentions "CFO". title_matches asks "does this look like our band"; this asks "is it
 # actually a job at a company we would place into". Both must pass.
+# "fractional" used to be blocked here. It is an engagement signal now (see
+# classify_engagement), not a vendor block. consultant / consulting / advisory /
+# outsourced still are, so "Fractional CFO Consultant" stays out.
 DISQUALIFYING_TITLE_PATTERNS = [
     # Vendors and service providers. Their whole business is being the outsourced CFO,
     # so their pages are full of target-looking words that are never a hire.
@@ -285,7 +379,6 @@ DISQUALIFYING_TITLE_PATTERNS = [
     r"\bconsulting\b",
     r"\badvisory\b",
     r"\boutsourced\b",
-    r"\bfractional\b",
     r"\bbookkeeping\b",
     r"\bcfo support\b",
     # Sales roles that sell to the office of the CFO.
@@ -308,6 +401,86 @@ def title_disqualified(title: str) -> bool:
     """True when a title that passed title_matches() is still not a real target role."""
     t = (title or "").lower().strip()
     return any(re.search(p, t) for p in DISQUALIFYING_TITLE_PATTERNS)
+
+
+# Stored on jobs.engagement_type / vc_jobs.engagement_type. Downstream perm workflows
+# keep rows where the value is null or "perm", and the fractional view reads the
+# other three. Part-time and temporary stay "perm": they were already kept inside
+# the same seniority band, and this change does not open a new bucket for them.
+ENGAGEMENT_PERM = "perm"
+ENGAGEMENT_FRACTIONAL = "fractional"
+ENGAGEMENT_INTERIM = "interim"
+ENGAGEMENT_CONTRACT = "contract"
+NON_PERM_ENGAGEMENTS = (ENGAGEMENT_FRACTIONAL, ENGAGEMENT_INTERIM, ENGAGEMENT_CONTRACT)
+
+_TITLE_FRACTIONAL_RE = re.compile(r"\bfractional\b", re.I)
+_TITLE_INTERIM_RE = re.compile(r"\binterim\b", re.I)
+# Singular "contract" / "contractor". Plural "contracts" is a function
+# ("Head of Contracts"), not an engagement, so it is not a signal.
+_TITLE_CONTRACT_RE = re.compile(r"\b(?:contractor|contract)\b", re.I)
+
+
+def engagement_from_title(title: str) -> Optional[str]:
+    """Fractional, interim, or contract when the title says so. Otherwise None."""
+    text = title or ""
+    if _TITLE_FRACTIONAL_RE.search(text):
+        return ENGAGEMENT_FRACTIONAL
+    if _TITLE_INTERIM_RE.search(text):
+        return ENGAGEMENT_INTERIM
+    if _TITLE_CONTRACT_RE.search(text):
+        return ENGAGEMENT_CONTRACT
+    return None
+
+
+def map_employment_type(raw: str) -> Optional[str]:
+    """Map an ATS employment-type string onto the engagement set.
+
+    Returns None when the string carries no recognized signal. Part-time,
+    temporary, and intern are recognized and stay perm-equivalent: those
+    postings already survive the seniority filter, and they are not the
+    fractional / interim / contract set downstream will split out.
+    """
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    text = re.sub(r"([a-z])([A-Z])", r"\1 \2", text)
+    text = text.replace("_", " ").replace("-", " ")
+    text = re.sub(r"\s+", " ", text).lower().strip()
+    text = text.replace("fulltime", "full time").replace("parttime", "part time")
+    if re.search(r"\bfractional\b", text):
+        return ENGAGEMENT_FRACTIONAL
+    if re.search(r"\binterim\b", text):
+        return ENGAGEMENT_INTERIM
+    if re.search(r"\b(?:contractors?|contracting|contract|freelance|freelancer|fixed term)\b", text):
+        return ENGAGEMENT_CONTRACT
+    if re.search(
+        r"\b(?:full time|permanent|regular|employee|fte|direct hire|salaried)\b",
+        text,
+    ):
+        return ENGAGEMENT_PERM
+    if re.search(
+        r"\b(?:part time|temporary|temp|intern|internship|casual|seasonal|volunteer)\b",
+        text,
+    ):
+        return ENGAGEMENT_PERM
+    return None
+
+
+def classify_engagement(title: str, employment_type: str = "") -> str:
+    """Combine the title and the ATS employment type.
+
+    The title wins. A posting titled "Fractional CFO" stays fractional when the
+    ATS calls it part-time or contract. No signal at all defaults to perm.
+    """
+    from_title = engagement_from_title(title)
+    if from_title:
+        return from_title
+    mapped = map_employment_type(employment_type)
+    if mapped:
+        return mapped
+    return ENGAGEMENT_PERM
 
 
 def location_status(location: str) -> str:
@@ -335,8 +508,56 @@ def is_us_location(location: str) -> bool:
     return location_status(location) != "non_us"
 
 
-def salary_qualifies(salary_text: str) -> bool:
+_HOURLY_RE = re.compile(r"(?:per\s+hour|\bhourly\b|\ban\s+hour\b|/hour\b|/hr\b)", re.I)
+_DAILY_RE = re.compile(r"(?:per\s+day|\bdaily\b|day\s+rate|per\s+diem|/day\b)", re.I)
+_WEEKLY_RE = re.compile(r"(?:per\s+week|\bweekly\b|/week\b)", re.I)
+_MONTHLY_RE = re.compile(
+    r"(?:per\s+month|per\s+mo\b|\bmonthly\b|\ba\s+month\b|\bretainer\b|/month\b|/mo\b)",
+    re.I,
+)
+_ANNUAL_RE = re.compile(
+    r"(?:per\s+year|per\s+annum|\bannual(?:ly|ized)?\b|\ba\s+year\b|\byearly\b|/year\b|/yr\b)",
+    re.I,
+)
+
+
+def compensation_period(salary_text: str) -> str:
+    """annual, hourly, daily, weekly, monthly, or unspecified.
+
+    An explicit annual marker wins when the text also mentions another period
+    ("$200,000 per year or $100/hour"), so the $200k floor still applies to
+    the annual figure. A day rate, hourly rate, weekly rate, or monthly
+    retainer with no annual marker is not an annual salary.
+    """
+    text = str(salary_text or "")
+    if not text.strip():
+        return "unspecified"
+    if _ANNUAL_RE.search(text):
+        return "annual"
+    if _HOURLY_RE.search(text):
+        return "hourly"
+    if _DAILY_RE.search(text):
+        return "daily"
+    if _WEEKLY_RE.search(text):
+        return "weekly"
+    if _MONTHLY_RE.search(text):
+        return "monthly"
+    return "unspecified"
+
+
+def salary_qualifies(salary_text: str, engagement_type: str = ENGAGEMENT_PERM) -> bool:
+    """$200k floor for annual (or unspecified numeric) salaries on perm roles.
+
+    Hourly, daily, weekly, and monthly amounts are not compared to that floor.
+    Fractional, interim, and contract roles are not dropped by it either: their
+    posted pay is often a retainer or day rate, and a number under $200k must
+    not throw the role away.
+    """
+    if engagement_type in NON_PERM_ENGAGEMENTS:
+        return True
     if not salary_text or not str(salary_text).strip():
+        return True
+    if compensation_period(salary_text) in ("hourly", "daily", "weekly", "monthly"):
         return True
     text = str(salary_text).replace(",", "").lower()
     matches = re.findall(r"\$?(\d+(?:\.\d+)?)([km]?)", text)
@@ -570,13 +791,90 @@ def _job_field(value) -> str:
     return str(value).strip()
 
 
-def _job_record(title, location, url, salary_text="") -> dict:
+def _job_record(title, location, url, salary_text="", employment_type="") -> dict:
     return {
         "title": _job_field(title),
         "location": _job_field(location),
         "url": _job_field(url),
         "salary_text": _job_field(salary_text),
+        "employment_type": _job_field(employment_type),
     }
+
+
+def _employment_strings(value) -> list[str]:
+    """Flatten a string, id/label object, or list into candidate employment texts."""
+    if isinstance(value, dict):
+        texts = []
+        for key in ("label", "name", "value", "id"):
+            texts.extend(_employment_strings(value.get(key)))
+        return texts
+    if isinstance(value, list):
+        texts = []
+        for item in value:
+            texts.extend(_employment_strings(item))
+        return texts
+    text = _job_field(value)
+    return [text] if text else []
+
+
+def _pick_employment_type(*values) -> str:
+    """First non-perm signal, else the first value that maps to perm, else blank.
+
+    Unrecognized strings are ignored so a department name in a loose `type`
+    field cannot become the engagement.
+    """
+    seen: list[str] = []
+    for value in values:
+        for text in _employment_strings(value):
+            if text not in seen:
+                seen.append(text)
+    for text in seen:
+        if map_employment_type(text) in NON_PERM_ENGAGEMENTS:
+            return text
+    for text in seen:
+        if map_employment_type(text) == ENGAGEMENT_PERM:
+            return text
+    return ""
+
+
+# Greenhouse has no standard employment field on the public board. Companies put
+# it in metadata under names like "Employment Type" (Full-time, Contract, Regular)
+# and sometimes also "Time Type" (Full time). Workplace Type is remote/hybrid
+# and must not be read as employment.
+_GREENHOUSE_EMPLOYMENT_NAMES = (
+    "employment type",
+    "type of employment",
+    "employee type",
+    "commitment",
+    "time type",
+    "position type",
+    "job type",
+)
+
+
+def _greenhouse_employment_type(job: dict) -> str:
+    ranked: list[tuple[int, str]] = []
+    for meta in job.get("metadata") or []:
+        if not isinstance(meta, dict):
+            continue
+        name = _job_field(meta.get("name")).lower()
+        if not name or "workplace" in name or "location" in name:
+            continue
+        priority = None
+        for index, hint in enumerate(_GREENHOUSE_EMPLOYMENT_NAMES):
+            if name == hint or hint in name:
+                priority = index
+                break
+        if priority is None:
+            continue
+        for text in _employment_strings(meta.get("value")):
+            ranked.append((priority, text))
+    ranked.sort(key=lambda item: item[0])
+    return _pick_employment_type(
+        job.get("employment_type"),
+        job.get("employmentType"),
+        *[text for _, text in ranked],
+    )
 
 
 def _greenhouse_location(job: dict) -> str:
@@ -630,7 +928,9 @@ def scrape_greenhouse(slug: str) -> list[dict]:
                 if m:
                     salary_text = m.group(0)
 
-            jobs.append(_job_record(title, location, job_url, salary_text))
+            jobs.append(_job_record(
+                title, location, job_url, salary_text, _greenhouse_employment_type(j),
+            ))
         except Exception as e:
             bad += 1
             log.warning(f"Greenhouse posting skipped ({slug}): {e}")
@@ -679,7 +979,12 @@ def scrape_lever(slug: str) -> list[dict]:
                 if m:
                     salary_text = m.group(0)
 
-            jobs.append(_job_record(title, location, job_url, salary_text))
+            # categories.commitment is Lever's employment type (Full-time, Contract,
+            # Permanent). workplaceType is remote/hybrid/onsite and is not read.
+            jobs.append(_job_record(
+                title, location, job_url, salary_text,
+                _pick_employment_type(cats.get("commitment")),
+            ))
         except Exception as e:
             bad += 1
             log.warning(f"Lever posting skipped ({slug}): {e}")
@@ -688,26 +993,56 @@ def scrape_lever(slug: str) -> list[dict]:
     return jobs
 
 
-def scrape_ashby(slug: str) -> list[dict]:
-    url = "https://jobs.ashbyhq.com/api/non-user-graphql"
-    query = {
+def _ashby_query(include_employment: bool) -> dict:
+    extra = " employmentType" if include_employment else ""
+    return {
         "operationName": "ApiJobBoardWithTeams",
-        "variables": {"organizationHostedJobsPageName": slug},
-        "query": """
-            query ApiJobBoardWithTeams($organizationHostedJobsPageName: String!) {
+        "variables": {},  # filled by the caller; kept here so the shape stays obvious
+        "query": f"""
+            query ApiJobBoardWithTeams($organizationHostedJobsPageName: String!) {{
               jobBoard: jobBoardWithTeams(
                 organizationHostedJobsPageName: $organizationHostedJobsPageName
-              ) {
-                jobPostings {
-                  id title locationName compensationTierSummary
-                }
-              }
-            }
+              ) {{
+                jobPostings {{
+                  id title locationName compensationTierSummary{extra}
+                }}
+              }}
+            }}
         """,
     }
-    try:
+
+
+def _ashby_employment_rejected(body: dict) -> bool:
+    """True when the public schema refused the employmentType field.
+
+    A bad field makes GraphQL return errors and no postings, which would zero
+    the board. The caller retries without the field.
+    """
+    for err in body.get("errors") or []:
+        message = err.get("message") if isinstance(err, dict) else str(err)
+        folded = str(message).lower().replace("_", "")
+        if "employmenttype" in folded:
+            return True
+    return False
+
+
+def scrape_ashby(slug: str) -> list[dict]:
+    url = "https://jobs.ashbyhq.com/api/non-user-graphql"
+
+    def _post(include_employment: bool) -> dict:
+        query = _ashby_query(include_employment)
+        query["variables"] = {"organizationHostedJobsPageName": slug}
         resp = requests.post(url, json=query, timeout=15)
         body = resp.json() or {}
+        if not isinstance(body, dict):
+            raise TypeError(f"Ashby response is {type(body).__name__}")
+        return body
+
+    try:
+        body = _post(True)
+        if _ashby_employment_rejected(body):
+            log.warning(f"Ashby board {slug} rejected employmentType; retrying without it")
+            body = _post(False)
         board = (body.get("data") or {}).get("jobBoard") or {}
         postings = board.get("jobPostings") or []
         jobs = []
@@ -722,6 +1057,7 @@ def scrape_ashby(slug: str) -> list[dict]:
                     p.get("locationName"),
                     f"https://jobs.ashbyhq.com/{slug}/{posting_id}",
                     p.get("compensationTierSummary"),
+                    _pick_employment_type(p.get("employmentType")),
                 ))
             except Exception as e:
                 bad += 1
@@ -773,6 +1109,7 @@ def scrape_smartrecruiters(slug: str) -> list[dict]:
                         location,
                         _job_field(p.get("ref")) or f"https://careers.smartrecruiters.com/{slug}/{posting_id}",
                         salary_text,
+                        _pick_employment_type(p.get("typeOfEmployment"), p.get("employmentType")),
                     ))
                 except Exception as e:
                     log.warning(f"SmartRecruiters posting skipped ({slug}): {e}")
@@ -813,7 +1150,18 @@ def scrape_workday(slug: str, careers_url: str = "") -> list[dict]:
             f"https://{slug}.wd{wd_num}.myworkdayjobs.com/en-US/{site}{ext_path}"
             if ext_path else ""
         )
-        return _job_record(posting.get("title"), loc, job_url, "")
+        # timeType is the employment field when the list payload has it. Fall
+        # back to short bullet labels ("Full time") only when it is absent.
+        # Long bullets are ignored so a description that mentions "contract"
+        # cannot set the engagement.
+        employment = _pick_employment_type(posting.get("timeType"))
+        if not employment:
+            short_bullets = [
+                bullet for bullet in (posting.get("bulletFields") or [])
+                if len(_job_field(bullet)) <= 40
+            ]
+            employment = _pick_employment_type(*short_bullets)
+        return _job_record(posting.get("title"), loc, job_url, "", employment)
 
     api_url = f"https://{slug}.wd{wd_num}.myworkdayjobs.com/wday/cxs/{slug}/{site}/jobs"
     payload = {"appliedFacets": {}, "limit": 20, "offset": 0, "searchText": ""}
@@ -863,6 +1211,14 @@ def scrape_rippling(slug: str) -> list[dict]:
                 _job_field(j.get("location")) or _job_field(j.get("workLocation")),
                 _job_field(j.get("url")) or f"https://app.rippling.com/jobs/{slug}/{posting_id}",
                 j.get("salary"),
+                # The public list payload often has no employment field (name, url,
+                # department, workLocation only). Read it when a board sends one.
+                _pick_employment_type(
+                    j.get("employmentType"),
+                    j.get("employment_type"),
+                    j.get("commitment"),
+                    j.get("typeOfEmployment"),
+                ),
             ))
         return jobs
     except Exception as e:
@@ -889,6 +1245,12 @@ def scrape_dover(slug: str) -> list[dict]:
                 j.get("location"),
                 _job_field(j.get("url")) or f"https://app.dover.com/apply/{slug}/{posting_id}",
                 j.get("salary_range"),
+                _pick_employment_type(
+                    j.get("employmentType"),
+                    j.get("employment_type"),
+                    j.get("commitment"),
+                    j.get("typeOfEmployment"),
+                ),
             ))
         return jobs
     except Exception as e:
@@ -924,6 +1286,7 @@ def scrape_bamboohr(slug: str) -> list[dict]:
                 location,
                 f"https://{slug}.bamboohr.com/careers/{_job_field(j.get('id'))}",
                 "",
+                _pick_employment_type(j.get("employmentStatusLabel"), j.get("employmentType")),
             ))
         return jobs
     except Exception as e:
@@ -1005,7 +1368,13 @@ def _extract_jobs_from_soup(soup: BeautifulSoup, careers_url: str) -> list[dict]
         loc_tags = item.find_all(["span", "p", "div"], class_=re.compile(r"loc|location|office", re.I))
         location = loc_tags[0].get_text(" ", strip=True) if loc_tags else ""
 
-        jobs.append({"title": title, "location": location, "url": job_url, "salary_text": ""})
+        jobs.append({
+            "title": title,
+            "location": location,
+            "url": job_url,
+            "salary_text": "",
+            "employment_type": "",
+        })
     return jobs
 
 
@@ -1528,18 +1897,26 @@ def scrape_jobs(table_key: str, company_id: Optional[int] = None, og_only: bool 
                     if title_disqualified(title):
                         log.debug(f"  SKIP disqualified title: {title} at {name}")
                         continue
+                    engagement = classify_engagement(title, _job_field(job.get("employment_type")))
                     if not is_us_location(location):
                         continue
-                    if not salary_qualifies(salary_text):
+                    if not salary_qualifies(salary_text, engagement):
                         continue
                     if location_status(location) == "unknown":
                         unknown_locations += 1
+                    if engagement in NON_PERM_ENGAGEMENTS:
+                        raw_type = _job_field(job.get("employment_type"))
+                        suffix = f" (ats {raw_type})" if raw_type else ""
+                        log.info(f"  {name}: {engagement} role: {title}{suffix}")
 
-                    # Check if job URL already exists
+                    # Check if job URL already exists. Re-seen rows are relabeled so
+                    # interim/contract jobs already in the table pick up engagement_type
+                    # on the next scan instead of staying unlabeled forever.
                     existing = sb_get(jobs_table, {"url": f"eq.{job_url}", "limit": "1"})
                     if existing:
                         update_payload = {
                             "last_seen": now,
+                            "engagement_type": engagement,
                         }
                         if table_key == "companies":
                             update_payload["dna_fit"] = True
@@ -1558,6 +1935,7 @@ def scrape_jobs(table_key: str, company_id: Optional[int] = None, og_only: bool 
                                 "url": job_url,
                                 "location": location,
                                 "salary_text": salary_text,
+                                "engagement_type": engagement,
                                 "vc_names": co.get("vc_names"),
                                 "source": source,
                                 "first_seen": now,
@@ -1573,6 +1951,7 @@ def scrape_jobs(table_key: str, company_id: Optional[int] = None, og_only: bool 
                                 "url": job_url,
                                 "location": location,
                                 "salary_text": salary_text,
+                                "engagement_type": engagement,
                                 "source": source,
                                 "first_seen": now,
                                 "last_seen": now,
@@ -1580,12 +1959,16 @@ def scrape_jobs(table_key: str, company_id: Optional[int] = None, og_only: bool 
                                 "status": "new",
                             }):
                                 log_write_failure("INSERT", jobs_table, f"company={name} title={title} url={job_url}")
-                        log.info(f"  NEW: {title} at {name}")
+                        log.info(f"  NEW: {title} at {name} [{engagement}]")
 
                     if table_key == "vc":
                         existing_main = sb_get("jobs", {"url": f"eq.{job_url}", "limit": "1"})
                         if existing_main:
-                            if not sb_patch("jobs", {"url": job_url}, {"last_seen": now, "dna_fit": True}):
+                            if not sb_patch("jobs", {"url": job_url}, {
+                                "last_seen": now,
+                                "dna_fit": True,
+                                "engagement_type": engagement,
+                            }):
                                 log_write_failure("PATCH", "jobs", f"company={name} url={job_url}")
                         else:
                             # Link the mirrored row to its `companies` record. Without
@@ -1597,6 +1980,7 @@ def scrape_jobs(table_key: str, company_id: Optional[int] = None, og_only: bool 
                                 "title": title,
                                 "url": job_url,
                                 "source": source,
+                                "engagement_type": engagement,
                                 "first_seen": now,
                                 "last_seen": now,
                                 "dna_fit": True,

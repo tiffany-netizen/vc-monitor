@@ -30,6 +30,9 @@ def test_title_location_salary_filters_basics():
         "Partnerships Manager - CFO Solutions",
         "Account Executive - CFO Solutions",
         "CFO Consultant - Digital Health",
+        "Fractional CFO Consultant",
+        "Interim CFO Advisory",
+        "Outsourced CFO",
         "CFO Support",
         "For Accounting & CFO Firms",
         "Legal & Business Operations Director (US)",
@@ -50,6 +53,9 @@ def test_title_disqualified_rejects_vendor_and_sales_titles(title):
         "Senior Director of Revenue Operations",
         "Vice President, Strategic Finance",
         "Director of Finance",
+        "Fractional CFO",
+        "Interim Chief Financial Officer",
+        "Contract VP of Finance",
     ],
 )
 def test_title_disqualified_keeps_real_targets(title):
@@ -113,6 +119,7 @@ def test_scrape_jobs_companies_inserts_only_matching_roles(monkeypatch):
     monkeypatch.setattr(job_scraper, "sb_get", fake_sb_get)
     monkeypatch.setattr(job_scraper, "get_jobs_for_company", lambda _: fake_jobs)
     monkeypatch.setattr(job_scraper.time, "sleep", lambda _: None)
+    monkeypatch.setattr(job_scraper, "url_is_live", lambda url, timeout=8: True)
     monkeypatch.setattr(job_scraper, "sb_insert", lambda table, data: inserts.append((table, data)) or True)
     monkeypatch.setattr(job_scraper, "sb_patch", lambda table, filters, data: patches.append((table, filters, data)) or True)
 
@@ -633,6 +640,7 @@ def test_scrape_logs_supabase_write_failures(monkeypatch, caplog):
     monkeypatch.setattr(job_scraper, "sb_get", fake_sb_get)
     monkeypatch.setattr(job_scraper, "get_jobs_for_company", lambda _: fake_jobs)
     monkeypatch.setattr(job_scraper.time, "sleep", lambda _: None)
+    monkeypatch.setattr(job_scraper, "url_is_live", lambda url, timeout=8: True)
     monkeypatch.setattr(job_scraper, "sb_insert", lambda table, data: False)
     monkeypatch.setattr(job_scraper, "sb_patch", lambda table, filters, data: True)
 
@@ -714,6 +722,7 @@ def test_discover_then_scrape_smoke_flow(monkeypatch):
         "salary_text": "$250,000",
         "url": "https://acme.com/careers/vp-ops",
     }])
+    monkeypatch.setattr(job_scraper, "url_is_live", lambda url, timeout=8: True)
     monkeypatch.setattr(job_scraper.time, "sleep", lambda _: None)
 
     job_scraper.discover_careers("companies")
