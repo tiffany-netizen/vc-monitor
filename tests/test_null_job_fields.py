@@ -69,7 +69,9 @@ def test_lever_null_location_list_normalizes_to_blank(monkeypatch):
 
     jobs = job_scraper.scrape_lever("built")
 
-    assert jobs == [{"title": "", "location": "", "url": "", "salary_text": ""}]
+    assert jobs == [{
+        "title": "", "location": "", "url": "", "salary_text": "", "employment_type": "",
+    }]
 
 
 def test_ashby_null_location_and_title_normalize_to_blank(monkeypatch):
