@@ -4,9 +4,18 @@
 
 name: GT Job Scraper
 
+# Dispatched runs carry their inputs in the run name, so the schedule guard below can
+# tell a full dispatched scan (both/all/og=false) from a narrow manual one.
+run-name: ${{ github.event_name == 'workflow_dispatch' && format('GT Job Scraper dispatch {0}/{1}/og={2}', inputs.table || 'both', inputs.mode || 'all', inputs.og_only || 'false') || 'GT Job Scraper' }}
+
 on:
   schedule:
-    - cron: '0 5 * * 1,3,5'   # Mon/Wed/Fri 1:00 AM ET (05:00 UTC). Nominal early so ~4–5.5h GH Actions delay still starts ~5–6:30 AM ET; ~1–1.5h runtime finishes before ~8 AM ET morning brief.
+    # Fallback only. The primary trigger is a workflow_dispatch fired at 5:00 AM ET by
+    # an external scheduler, because GitHub's cron has been starting this 4-16h late.
+    # If a full dispatched scan already ran (or is running) in the last 20h, the
+    # schedule-guard job skips this run so the scan and the Make enrichment chain
+    # don't fire twice in one day.
+    - cron: '0 5 * * 1,3,5'   # Mon/Wed/Fri 1:00 AM ET (05:00 UTC)
   workflow_dispatch:
     inputs:
       table:
@@ -22,8 +31,46 @@ on:
         required: false
         default: 'all'
 
+permissions:
+  contents: read
+  actions: read
+
+# Never run two scans at once (e.g. a late cron landing on top of the 5 AM dispatch).
+concurrency:
+  group: gt-job-scraper
+  cancel-in-progress: false
+
 jobs:
+  schedule-guard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      skip: ${{ steps.check.outputs.skip }}
+    steps:
+      - name: Skip a late cron run if a full dispatched scan already ran
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          if [ "$EVENT" != "schedule" ]; then
+            echo "skip=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          SINCE=$(date -u -d '20 hours ago' +%Y-%m-%dT%H:%M:%SZ)
+          COUNT=$(gh api "repos/$REPO/actions/workflows/job-scan.yml/runs?event=workflow_dispatch&created=%3E%3D$SINCE&per_page=50" \
+            --jq '[.workflow_runs[] | select(.display_title == "GT Job Scraper dispatch both/all/og=false") | select(.conclusion == "success" or .status != "completed")] | length' || echo 0)
+          echo "Full dispatched scans since $SINCE (success or still running): $COUNT"
+          if [ "${COUNT:-0}" -gt 0 ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "Skipping scheduled scan: a dispatched full scan already covered today." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
   scrape:
+    needs: schedule-guard
+    if: ${{ needs.schedule-guard.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 180
     steps:
